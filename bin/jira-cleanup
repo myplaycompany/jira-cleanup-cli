@@ -1,0 +1,151 @@
+#!/bin/bash
+
+# Jira Cleanup Script
+# 머지된 PR이 있지만 완료되지 않은 티켓을 찾아서 정리합니다.
+
+set -e
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+# Configuration
+GITHUB_ORG="myplaycompany"
+STORY_POINT_FIELD="customfield_10016"
+
+echo -e "${BLUE}========================================${NC}"
+echo -e "${BLUE}   Jira Ticket Cleanup Agent${NC}"
+echo -e "${BLUE}========================================${NC}"
+echo ""
+
+# Get current user
+JIRA_USER=$(jira me 2>/dev/null)
+if [ -z "$JIRA_USER" ]; then
+    echo -e "${RED}Error: jira-cli not configured. Run 'jira init' first.${NC}"
+    exit 1
+fi
+echo -e "${GREEN}Current user: ${JIRA_USER}${NC}"
+echo ""
+
+# Get Jira auth token from debug output
+get_jira_auth() {
+    jira --debug issue list --paginate 1 2>&1 | grep "Authorization: Basic" | awk '{print $2" "$3}'
+}
+
+# Step 1: Find incomplete tickets assigned to me
+echo -e "${YELLOW}Step 1: Finding incomplete tickets...${NC}"
+TICKETS=$(jira issue list --assignee "$JIRA_USER" -q "status != 완료 AND status != Done AND status != Closed" --plain --no-headers --columns key 2>/dev/null)
+
+if [ -z "$TICKETS" ]; then
+    echo -e "${GREEN}No incomplete tickets found. All done!${NC}"
+    exit 0
+fi
+
+TICKET_COUNT=$(echo "$TICKETS" | wc -l | tr -d ' ')
+echo -e "Found ${TICKET_COUNT} incomplete tickets"
+echo ""
+
+# Step 2: Check which tickets have merged PRs
+echo -e "${YELLOW}Step 2: Checking for merged PRs...${NC}"
+echo ""
+
+MERGED_TICKETS=()
+MERGED_INFO=()
+
+for ticket in $TICKETS; do
+    result=$(gh search prs "$ticket" --owner="$GITHUB_ORG" --merged --json repository,title,url,closedAt 2>/dev/null || echo "[]")
+
+    if [ "$result" != "[]" ] && [ -n "$result" ]; then
+        # Extract info
+        pr_title=$(echo "$result" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d[0]['title'] if d else '')" 2>/dev/null)
+        pr_url=$(echo "$result" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d[0]['url'] if d else '')" 2>/dev/null)
+        merged_at=$(echo "$result" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d[0]['closedAt'][:10] if d else '')" 2>/dev/null)
+
+        if [ -n "$pr_url" ]; then
+            MERGED_TICKETS+=("$ticket")
+            MERGED_INFO+=("$ticket|$pr_title|$pr_url|$merged_at")
+
+            # Get ticket summary
+            summary=$(jira issue list -q "key=$ticket" --plain --no-headers --columns summary 2>/dev/null | head -1)
+            echo -e "${GREEN}✓ $ticket${NC}: $summary"
+            echo -e "  PR: $pr_title"
+            echo -e "  Merged: $merged_at"
+            echo -e "  URL: $pr_url"
+            echo ""
+        fi
+    fi
+done
+
+if [ ${#MERGED_TICKETS[@]} -eq 0 ]; then
+    echo -e "${GREEN}No tickets with merged PRs found that need cleanup.${NC}"
+    exit 0
+fi
+
+echo -e "${BLUE}========================================${NC}"
+echo -e "${YELLOW}Found ${#MERGED_TICKETS[@]} tickets with merged PRs${NC}"
+echo -e "${BLUE}========================================${NC}"
+echo ""
+
+# Ask for confirmation
+echo -e "${YELLOW}Do you want to:${NC}"
+echo "  1. Mark these tickets as '완료'"
+echo "  2. Add deployment comments"
+echo "  3. Set story points (1-3)"
+echo ""
+read -p "Proceed? (y/n): " confirm
+
+if [ "$confirm" != "y" ] && [ "$confirm" != "Y" ]; then
+    echo -e "${YELLOW}Cancelled.${NC}"
+    exit 0
+fi
+
+# Get Jira auth
+echo ""
+echo -e "${YELLOW}Step 3: Getting Jira authentication...${NC}"
+AUTH=$(get_jira_auth)
+
+if [ -z "$AUTH" ]; then
+    echo -e "${RED}Error: Could not get Jira auth token${NC}"
+    exit 1
+fi
+
+# Step 4: Process each ticket
+echo ""
+echo -e "${YELLOW}Step 4: Processing tickets...${NC}"
+echo ""
+
+for info in "${MERGED_INFO[@]}"; do
+    IFS='|' read -r ticket pr_title pr_url merged_at <<< "$info"
+
+    echo -e "${BLUE}Processing $ticket...${NC}"
+
+    # Move to 완료
+    jira issue move "$ticket" "완료" 2>/dev/null && echo -e "  ${GREEN}✓${NC} Status changed to 완료"
+
+    # Add comment
+    comment="PR이 ${merged_at}에 머지되어 배포 완료되었습니다. 🚀
+${pr_url}"
+    jira issue comment add "$ticket" "$comment" 2>/dev/null && echo -e "  ${GREEN}✓${NC} Comment added"
+
+    # Ask for story points
+    read -p "  Story points for $ticket (1-3, or skip with Enter): " points
+
+    if [ -n "$points" ] && [ "$points" -ge 1 ] && [ "$points" -le 3 ]; then
+        curl -s -X PUT \
+            -H "Content-Type: application/json" \
+            -H "Authorization: $AUTH" \
+            "https://myplaycompany.atlassian.net/rest/api/3/issue/$ticket" \
+            -d "{\"fields\":{\"$STORY_POINT_FIELD\":$points}}" && echo -e "  ${GREEN}✓${NC} Story points set to $points"
+    fi
+
+    echo ""
+done
+
+echo -e "${GREEN}========================================${NC}"
+echo -e "${GREEN}   Cleanup Complete!${NC}"
+echo -e "${GREEN}========================================${NC}"
+echo ""
+echo -e "Processed ${#MERGED_TICKETS[@]} tickets"
